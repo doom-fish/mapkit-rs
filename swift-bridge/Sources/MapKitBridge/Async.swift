@@ -2,17 +2,26 @@ import Foundation
 import MapKit
 
 // MARK: - Async bridge for MapKit completion-handler APIs
-//
-// Each @_cdecl thunk:
-// 1. Retains the caller-supplied object for the Task's lifetime (via
-//    Unmanaged.retain / defer { Unmanaged.release }) so the Rust side may
-//    release its handle independently without causing use-after-free.
-// 2. Wraps the completion-handler API in withCheckedThrowingContinuation.
-// 3. Fires the C callback with either a JSON string (result) or an error
-//    C-string.  JSON strings are provided via withCString{} so they are
-//    valid only for the callback's duration; the Rust side copies them.
-// 4. Uses Task { @MainActor in ... } for APIs that require the main thread
-//    (MKLocalSearch, MKDirections) and Task { ... } for the rest.
+
+private func completeJSON<Response, Payload: Encodable>(
+    _ response: Response?,
+    error: Error?,
+    missing: String,
+    _ callback: @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafeMutableRawPointer) -> Void,
+    _ context: UnsafeMutableRawPointer,
+    encode: (Response) -> Payload
+) {
+    guard let response else {
+        (error?.localizedDescription ?? missing).withCString { callback(nil, $0, context) }
+        return
+    }
+    do {
+        let json = try mkrEncodeJSON(encode(response))
+        json.withCString { callback($0, nil, context) }
+    } catch {
+        error.localizedDescription.withCString { callback(nil, $0, context) }
+    }
+}
 
 // MARK: MKLocalSearch.start
 
@@ -26,29 +35,14 @@ public func mk_local_search_start_async(
         "missing MKLocalSearch".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKLocalSearch>.fromOpaque(search)
-    _ = unmanaged.retain()
-    let localSearch = unmanaged.takeUnretainedValue()
-    Task { @MainActor in
-        defer { unmanaged.release() }
-        do {
-            let response = try await withCheckedThrowingContinuation { cont in
-                localSearch.start { response, error in
-                    if let response {
-                        cont.resume(returning: response)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKLocalSearch.start failed without response"]
-                        ))
-                    }
-                }
-            }
-            let json = try mkrEncodeJSON(mkrEncodeLocalSearchResponse(response))
-            json.withCString { cb($0, nil, ctx) }
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
+    let unmanaged = Unmanaged<MKLocalSearch>.fromOpaque(search).retain()
+    DispatchQueue.main.async {
+        unmanaged.takeUnretainedValue().start { response, error in
+            defer { unmanaged.release() }
+            completeJSON(
+                response, error: error, missing: "MKLocalSearch.start failed without response",
+                cb, ctx, encode: mkrEncodeLocalSearchResponse
+            )
         }
     }
 }
@@ -65,29 +59,14 @@ public func mk_directions_calculate_async(
         "missing MKDirections".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKDirections>.fromOpaque(directions)
-    _ = unmanaged.retain()
-    let routeService = unmanaged.takeUnretainedValue()
-    Task { @MainActor in
-        defer { unmanaged.release() }
-        do {
-            let response = try await withCheckedThrowingContinuation { cont in
-                routeService.calculate { response, error in
-                    if let response {
-                        cont.resume(returning: response)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKDirections.calculate failed without response"]
-                        ))
-                    }
-                }
-            }
-            let json = try mkrEncodeJSON(mkrEncodeDirectionsResponse(response))
-            json.withCString { cb($0, nil, ctx) }
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
+    let unmanaged = Unmanaged<MKDirections>.fromOpaque(directions).retain()
+    DispatchQueue.main.async {
+        unmanaged.takeUnretainedValue().calculate { response, error in
+            defer { unmanaged.release() }
+            completeJSON(
+                response, error: error, missing: "MKDirections.calculate failed without response",
+                cb, ctx, encode: mkrEncodeDirectionsResponse
+            )
         }
     }
 }
@@ -104,29 +83,14 @@ public func mk_directions_calculate_eta_async(
         "missing MKDirections".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKDirections>.fromOpaque(directions)
-    _ = unmanaged.retain()
-    let routeService = unmanaged.takeUnretainedValue()
-    Task { @MainActor in
-        defer { unmanaged.release() }
-        do {
-            let response = try await withCheckedThrowingContinuation { cont in
-                routeService.calculateETA { response, error in
-                    if let response {
-                        cont.resume(returning: response)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKDirections.calculateETA failed without response"]
-                        ))
-                    }
-                }
-            }
-            let json = try mkrEncodeJSON(mkrEncodeETAResponse(response))
-            json.withCString { cb($0, nil, ctx) }
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
+    let unmanaged = Unmanaged<MKDirections>.fromOpaque(directions).retain()
+    DispatchQueue.main.async {
+        unmanaged.takeUnretainedValue().calculateETA { response, error in
+            defer { unmanaged.release() }
+            completeJSON(
+                response, error: error, missing: "MKDirections.calculateETA failed without response",
+                cb, ctx, encode: mkrEncodeETAResponse
+            )
         }
     }
 }
@@ -144,28 +108,17 @@ public func mk_map_snapshotter_start_async(
         "missing MKMapSnapshotter".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKMapSnapshotter>.fromOpaque(snapshotter)
-    _ = unmanaged.retain()
-    let bridge = unmanaged.takeUnretainedValue()
-    Task {
-        defer { unmanaged.release() }
-        do {
-            let snapshot = try await withCheckedThrowingContinuation { cont in
-                bridge.start(with: DispatchQueue.global(qos: .userInitiated)) { snapshot, error in
-                    if let snapshot {
-                        cont.resume(returning: snapshot)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKMapSnapshotter.start failed without snapshot"]
-                        ))
-                    }
-                }
+    let unmanaged = Unmanaged<MKMapSnapshotter>.fromOpaque(snapshotter).retain()
+    let queue = DispatchQueue.global(qos: .userInitiated)
+    queue.async {
+        unmanaged.takeUnretainedValue().start(with: queue) { snapshot, error in
+            defer { unmanaged.release() }
+            if let snapshot {
+                cb(mkrRetain(snapshot), nil, ctx)
+            } else {
+                let message = error?.localizedDescription ?? "MKMapSnapshotter.start failed without snapshot"
+                message.withCString { cb(nil, $0, ctx) }
             }
-            cb(mkrRetain(snapshot), nil, ctx)
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
         }
     }
 }
@@ -183,29 +136,16 @@ public func mk_geocoding_request_map_items_async(
         "missing MKGeocodingRequest".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKGeocodingRequest>.fromOpaque(request)
-    _ = unmanaged.retain()
-    let geocoder = unmanaged.takeUnretainedValue()
-    Task { @MainActor in
-        defer { unmanaged.release() }
-        do {
-            let mapItems = try await withCheckedThrowingContinuation { cont in
-                geocoder.getMapItems { mapItems, error in
-                    if let mapItems {
-                        cont.resume(returning: mapItems)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKGeocodingRequest.getMapItems failed without items"]
-                        ))
-                    }
-                }
+    let unmanaged = Unmanaged<MKGeocodingRequest>.fromOpaque(request).retain()
+    DispatchQueue.main.async {
+        unmanaged.takeUnretainedValue().getMapItems { mapItems, error in
+            defer { unmanaged.release() }
+            completeJSON(
+                mapItems, error: error, missing: "MKGeocodingRequest.getMapItems failed without items",
+                cb, ctx
+            ) {
+                $0.map(mkrEncodeMapItem)
             }
-            let json = try mkrEncodeJSON(mapItems.map(mkrEncodeMapItem))
-            json.withCString { cb($0, nil, ctx) }
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
         }
     }
 }
@@ -223,29 +163,16 @@ public func mk_reverse_geocoding_request_map_items_async(
         "missing MKReverseGeocodingRequest".withCString { cb(nil, $0, ctx) }
         return
     }
-    let unmanaged = Unmanaged<MKReverseGeocodingRequest>.fromOpaque(request)
-    _ = unmanaged.retain()
-    let geocoder = unmanaged.takeUnretainedValue()
-    Task { @MainActor in
-        defer { unmanaged.release() }
-        do {
-            let mapItems = try await withCheckedThrowingContinuation { cont in
-                geocoder.getMapItems { mapItems, error in
-                    if let mapItems {
-                        cont.resume(returning: mapItems)
-                    } else {
-                        cont.resume(throwing: error ?? NSError(
-                            domain: "mapkit-rs",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "MKReverseGeocodingRequest.getMapItems failed without items"]
-                        ))
-                    }
-                }
+    let unmanaged = Unmanaged<MKReverseGeocodingRequest>.fromOpaque(request).retain()
+    DispatchQueue.main.async {
+        unmanaged.takeUnretainedValue().getMapItems { mapItems, error in
+            defer { unmanaged.release() }
+            completeJSON(
+                mapItems, error: error, missing: "MKReverseGeocodingRequest.getMapItems failed without items",
+                cb, ctx
+            ) {
+                $0.map(mkrEncodeMapItem)
             }
-            let json = try mkrEncodeJSON(mapItems.map(mkrEncodeMapItem))
-            json.withCString { cb($0, nil, ctx) }
-        } catch {
-            error.localizedDescription.withCString { cb(nil, $0, ctx) }
         }
     }
 }
